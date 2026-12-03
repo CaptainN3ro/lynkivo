@@ -7,17 +7,14 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    environment:
-      # Inside the container the app always listens on 3000.
-      # PORT from .env only sets the host port (e.g. the one nginx proxies to).
-      PORT: "3000"
+    # PORT from .env is used everywhere: host port, container port, app port.
     ports:
-      - "${PORT:-3000}:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     volumes:
       # Persistent data: links DB, settings, uploaded logos/favicons
       - lynkivo_data:/app/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:3000/login"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost:$${PORT:-3000}/login > /dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
