@@ -2,7 +2,7 @@ services:
   lynkivo:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: dockerfile
     container_name: lynkivo
     restart: unless-stopped
     env_file:

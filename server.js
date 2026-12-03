@@ -9,9 +9,16 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { t, languageNames } from './i18n.js';
 import { generatePalette, paletteToCSS } from './colors.js';
+import { checkOpenSSL } from './runtime-check.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
+
+// ── Runtime check ─────────────────────────────────────────────────────────────
+// Lynkivo uses no ML-KEM/ML-DSA, so an old OpenSSL only warns.
+const opensslCheck = checkOpenSSL(process.versions.openssl, { usesPostQuantum: false });
+if (opensslCheck.level === 'fatal') { console.error(`\n❌  ${opensslCheck.message}\n`); process.exit(1); }
+if (opensslCheck.level === 'warn') console.warn(`⚠️  ${opensslCheck.message}`);
 
 // ── Config (all values must come from environment / .env) ────────────────────
 function requireEnv(name) {

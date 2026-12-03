@@ -1,5 +1,5 @@
 # ── Build stage ───────────────────────────────────────────────────────────────
-FROM node:22-alpine AS deps
+FROM node:24-alpine AS deps
 
 WORKDIR /app
 
@@ -8,7 +8,7 @@ COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
-FROM node:22-alpine AS runtime
+FROM node:24-alpine AS runtime
 
 # Non-root user for security
 RUN addgroup -S lynkivo && adduser -S lynkivo -G lynkivo
@@ -19,7 +19,7 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 
 # Copy application source
-COPY server.js colors.js i18n.js package.json ./
+COPY server.js colors.js i18n.js runtime-check.js package.json ./
 
 # Data directory — mounted as a named volume in production
 RUN mkdir -p /app/data/uploads \
