@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import { t, languageNames } from './i18n.js';
 import { generatePalette, paletteToCSS } from './colors.js';
 import { checkOpenSSL } from './runtime-check.js';
+import { esc, jsStr, isHexColor, isHttpUrl, THEMES } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -57,7 +58,17 @@ function loadDB() {
 function saveDB(db) { writeFileSync(DB_FILE, JSON.stringify(db, null, 2)); }
 function loadSettings() {
   if (!existsSync(SETTINGS_FILE)) writeFileSync(SETTINGS_FILE, JSON.stringify(DEFAULT_SETTINGS, null, 2));
-  return { ...DEFAULT_SETTINGS, ...JSON.parse(readFileSync(SETTINGS_FILE, 'utf8')) };
+  return sanitizeSettings({ ...DEFAULT_SETTINGS, ...JSON.parse(readFileSync(SETTINGS_FILE, 'utf8')) });
+}
+// Drop stored values that are not valid (e.g. written before input validation existed).
+function sanitizeSettings(s) {
+  if (!isHexColor(s.accentColor)) s.accentColor = DEFAULT_SETTINGS.accentColor;
+  if (!THEMES.includes(s.theme)) s.theme = DEFAULT_SETTINGS.theme;
+  if (!Object.hasOwn(languageNames, s.language)) s.language = DEFAULT_SETTINGS.language;
+  for (const k of ['privacyUrl', 'imprintUrl', 'termsUrl']) if (s[k] && !isHttpUrl(s[k])) s[k] = '';
+  for (const k of ['logo', 'favicon']) if (s[k] && !/^[a-z]+_\d+\.[a-z0-9]+$/.test(s[k])) s[k] = null;
+  s.companyName = String(s.companyName ?? '');
+  return s;
 }
 function saveSettings(s) { writeFileSync(SETTINGS_FILE, JSON.stringify(s, null, 2)); }
 
@@ -80,7 +91,7 @@ const getCSS = s => paletteToCSS(generatePalette(s.accentColor || '#00e5ff', s.t
 
 function faviconTag(s) {
   return s.favicon
-    ? `<link rel="icon" href="/uploads/${s.favicon}">`
+    ? `<link rel="icon" href="/uploads/${esc(s.favicon)}">`
     : `<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='${encodeURIComponent(s.accentColor||'#00e5ff')}'/><text x='50%' y='58%' dominant-baseline='middle' text-anchor='middle' font-size='18' font-family='serif' fill='%230a0a0a'>⚡</text></svg>">`;
 }
 
@@ -135,8 +146,8 @@ nav{border-bottom:1px solid var(--border);padding:14px 32px;display:grid;grid-te
 function adminNav(s, active) {
   const lang = s.language || 'de';
   const logo = s.logo
-    ? `<img src="/uploads/${s.logo}" style="height:28px;object-fit:contain" alt="">`
-    : `<span class="wordmark">${s.companyName || 'Lynkivo'}</span>`;
+    ? `<img src="/uploads/${esc(s.logo)}" style="height:28px;object-fit:contain" alt="">`
+    : `<span class="wordmark">${esc(s.companyName || 'Lynkivo')}</span>`;
   return `<nav>
     <div class="nav-left">${logo}</div>
     <div class="nav-center">
@@ -179,16 +190,16 @@ function loginPage(s, err = false) {
   const lang = s.language || 'de';
   const css = getCSS(s);
   const logoHtml = s.logo
-    ? `<img src="/uploads/${s.logo}" style="max-height:52px;max-width:200px;object-fit:contain;margin-bottom:20px" alt="">`
-    : `<div class="wordmark" style="font-size:2rem;margin-bottom:6px">${s.companyName||'Lynkivo'}</div>`;
+    ? `<img src="/uploads/${esc(s.logo)}" style="max-height:52px;max-width:200px;object-fit:contain;margin-bottom:20px" alt="">`
+    : `<div class="wordmark" style="font-size:2rem;margin-bottom:6px">${esc(s.companyName||'Lynkivo')}</div>`;
   const legal = [
-    s.privacyUrl ? `<a href="${s.privacyUrl}" target="_blank">${t(lang,'login_privacy')}</a>` : '',
-    s.imprintUrl ? `<a href="${s.imprintUrl}" target="_blank">${t(lang,'login_imprint')}</a>` : '',
-    s.termsUrl   ? `<a href="${s.termsUrl}"   target="_blank">${t(lang,'login_terms')}</a>`   : '',
+    s.privacyUrl ? `<a href="${esc(s.privacyUrl)}" target="_blank" rel="noopener noreferrer">${t(lang,'login_privacy')}</a>` : '',
+    s.imprintUrl ? `<a href="${esc(s.imprintUrl)}" target="_blank" rel="noopener noreferrer">${t(lang,'login_imprint')}</a>` : '',
+    s.termsUrl   ? `<a href="${esc(s.termsUrl)}" target="_blank" rel="noopener noreferrer">${t(lang,'login_terms')}</a>`   : '',
   ].filter(Boolean).join('<span style="opacity:.35">·</span>');
   return `<!DOCTYPE html><html lang="${lang}"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${s.companyName||'Lynkivo'} · ${t(lang,'login_title')}</title>
+<title>${esc(s.companyName||'Lynkivo')} · ${t(lang,'login_title')}</title>
 ${faviconTag(s)}${fonts()}${baseCSS(css)}
 <style>
 body{display:flex;flex-direction:column;align-items:center;justify-content:center;
@@ -222,6 +233,7 @@ app.get('/admin', webAuth, (req, res) => res.send(dashboardPage(loadSettings(), 
 app.post('/admin/create', webAuth, (req, res) => {
   const { slug, target } = req.body;
   if (!target) return res.redirect('/admin?error=missing_target');
+  if (!isHttpUrl(target)) return res.redirect('/admin?error=invalid_url');
   const db = loadDB();
   const key = slug?.trim() || nanoid(7);
   if (db.links[key]) return res.redirect(`/admin?error=slug_taken&slug=${encodeURIComponent(key)}`);
@@ -235,6 +247,7 @@ app.post('/admin/delete/:slug', webAuth, (req, res) => {
 });
 app.post('/admin/update/:slug', webAuth, (req, res) => {
   const { target } = req.body;
+  if (!isHttpUrl(target)) return res.redirect('/admin?error=invalid_url');
   const db = loadDB();
   if (!db.links[req.params.slug]) return res.redirect('/admin?error=not_found');
   db.links[req.params.slug].target = target.trim(); saveDB(db);
@@ -246,28 +259,32 @@ function dashboardPage(s, links, q = {}) {
   const css = getCSS(s);
   const entries = Object.entries(links);
   const successKey = {created:'toast_created',deleted:'toast_deleted',updated:'toast_updated'}[q.success]||'';
-  const errorKey   = {slug_taken:'toast_error_slug_taken',missing_target:'toast_error_missing_target',not_found:'toast_error_not_found'}[q.error]||'';
-  const toastJS    = successKey ? `showToast('ok','${t(lang,successKey)}${q.slug?': /'+q.slug:''}')` :
-                     errorKey   ? `showToast('err','${t(lang,errorKey)}${q.slug?': /'+q.slug:''}')` : '';
+  const errorKey   = {slug_taken:'toast_error_slug_taken',missing_target:'toast_error_missing_target',not_found:'toast_error_not_found',
+                      invalid_slug:'toast_error_invalid_slug',invalid_url:'toast_error_invalid_url'}[q.error]||'';
+  // q.slug comes from the URL: encode it as a JS string literal (lands inside a <script> block)
+  const msg        = k => jsStr(t(lang,k) + (typeof q.slug === 'string' && q.slug ? ': /' + q.slug : ''));
+  const toastJS    = successKey ? `showToast('ok',${msg(successKey)})` :
+                     errorKey   ? `showToast('err',${msg(errorKey)})` : '';
 
   const rows = !entries.length
     ? `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:48px">${t(lang,'dash_no_links')}</td></tr>`
     : entries.map(([slug,d])=>{
         const date = new Date(d.created).toLocaleDateString(lang==='de'?'de-DE':lang==='fr'?'fr-FR':'en-US',{day:'2-digit',month:'2-digit',year:'2-digit'});
-        const safeTarget = d.target.replace(/"/g,'&quot;').replace(/'/g,"\\'");
+        const target = String(d.target ?? '');
+        const slugUrl = encodeURIComponent(slug);
         return `<tr>
           <td><div style="display:flex;align-items:center;gap:8px">
-            <a href="/${slug}" target="_blank" style="color:var(--accent);font-weight:500">/${slug}</a>
-            <button class="copy-btn" onclick="doCopy(this,'${slug}')" title="Copy" style="background:none;border:none;color:var(--muted);cursor:pointer;display:flex;padding:2px;border-radius:4px;transition:color .15s">
+            <a href="/${esc(slugUrl)}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:500">/${esc(slug)}</a>
+            <button class="copy-btn" type="button" data-slug="${esc(slugUrl)}" title="Copy" style="background:none;border:none;color:var(--muted);cursor:pointer;display:flex;padding:2px;border-radius:4px;transition:color .15s">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
             </button>
           </div></td>
-          <td style="color:var(--muted);max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${d.target.replace(/"/g,'&quot;')}">${d.target}</td>
-          <td style="color:var(--accent2);font-weight:500">${d.hits}</td>
-          <td style="color:var(--muted);font-size:.75rem">${date}</td>
+          <td style="color:var(--muted);max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(target)}">${esc(target)}</td>
+          <td style="color:var(--accent2);font-weight:500">${Number(d.hits) || 0}</td>
+          <td style="color:var(--muted);font-size:.75rem">${esc(date)}</td>
           <td><div style="display:flex;gap:6px;align-items:center">
-            <button class="btn-edit" onclick="openEdit('${slug}','${safeTarget}')">${t(lang,'dash_edit')}</button>
-            <form method="POST" action="/admin/delete/${slug}" style="display:inline" onsubmit="return confirm('/${slug} ${t(lang,'dash_delete_confirm')}')">
+            <button class="btn-edit" type="button" data-slug="${esc(slugUrl)}" data-target="${esc(target)}">${t(lang,'dash_edit')}</button>
+            <form method="POST" action="/admin/delete/${esc(slugUrl)}" class="del-form" style="display:inline" data-confirm="${esc('/' + slug + ' ' + t(lang,'dash_delete_confirm'))}">
               <button class="btn-del" type="submit">${t(lang,'dash_delete')}</button>
             </form>
           </div></td>
@@ -276,7 +293,7 @@ function dashboardPage(s, links, q = {}) {
 
   return `<!DOCTYPE html><html lang="${lang}"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${s.companyName||'Lynkivo'} · ${t(lang,'nav_links')}</title>
+<title>${esc(s.companyName||'Lynkivo')} · ${t(lang,'nav_links')}</title>
 ${faviconTag(s)}${fonts()}${baseCSS(css)}
 <style>
 body{background-image:radial-gradient(ellipse 70% 30% at 85% -5%,var(--glow) 0%,transparent 55%),radial-gradient(ellipse 50% 25% at -5% 85%,var(--glow2) 0%,transparent 55%)}
@@ -323,7 +340,7 @@ ${adminNav(s,'links')}
       <label class="field-label">${t(lang,'edit_new_target')}</label>
       <input type="url" name="target" id="editTarget" required>
       <div class="m-actions">
-        <button type="button" class="btn-ghost" onclick="closeModal()" style="flex:1">${t(lang,'edit_cancel')}</button>
+        <button type="button" class="btn-ghost" id="cancelEdit" style="flex:1">${t(lang,'edit_cancel')}</button>
         <button type="submit" class="btn-primary" style="flex:1;justify-content:center">${t(lang,'edit_save')}</button>
       </div>
     </form>
@@ -333,8 +350,14 @@ ${adminNav(s,'links')}
 function openEdit(slug,target){document.getElementById('editTarget').value=target;document.getElementById('editForm').action='/admin/update/'+slug;document.getElementById('modal').classList.add('open');setTimeout(()=>document.getElementById('editTarget').focus(),50)}
 function closeModal(){document.getElementById('modal').classList.remove('open')}
 document.getElementById('modal').addEventListener('click',e=>{if(e.target===e.currentTarget)closeModal()})
+document.getElementById('cancelEdit').addEventListener('click',closeModal)
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()})
-async function doCopy(btn,slug){await navigator.clipboard.writeText(location.origin+'/'+slug);btn.style.color='var(--accent)';showToast('ok','${t(lang,'dash_copy')}');setTimeout(()=>btn.style.color='',1500)}
+document.addEventListener('click',e=>{
+  const c=e.target.closest('.copy-btn');if(c)return doCopy(c,c.dataset.slug);
+  const ed=e.target.closest('.btn-edit');if(ed)openEdit(ed.dataset.slug,ed.dataset.target);
+})
+document.querySelectorAll('.del-form').forEach(f=>f.addEventListener('submit',e=>{if(!confirm(f.dataset.confirm))e.preventDefault()}))
+async function doCopy(btn,slug){await navigator.clipboard.writeText(location.origin+'/'+slug);btn.style.color='var(--accent)';showToast('ok',${jsStr(t(lang,'dash_copy'))});setTimeout(()=>btn.style.color='',1500)}
 function showToast(type,msg){const w=document.getElementById('toast');const el=document.createElement('div');el.className='toast-item toast-'+type;el.textContent=msg;w.appendChild(el);setTimeout(()=>{el.style.opacity='0';el.style.transition='opacity .3s';setTimeout(()=>el.remove(),300)},3000)}
 ${toastJS?`window.addEventListener('load',()=>${toastJS})`:''}</script>
 </body></html>`;
@@ -347,14 +370,20 @@ app.get('/admin/settings', webAuth, (req, res) => res.send(settingsPage(loadSett
 
 app.post('/admin/settings', webAuth, (req, res) => {
   const s = loadSettings();
-  const { companyName, accentColor, theme, language, privacyUrl, imprintUrl, termsUrl } = req.body;
-  if (companyName !== undefined) s.companyName = companyName.trim();
+  const str = v => typeof v === 'string' ? v.trim() : '';
+  const { companyName, accentColor, theme, language } = req.body;
+  const urls = { privacyUrl: str(req.body.privacyUrl), imprintUrl: str(req.body.imprintUrl), termsUrl: str(req.body.termsUrl) };
+  if ((accentColor && !isHexColor(accentColor)) ||
+      (theme && !THEMES.includes(theme)) ||
+      (language && !Object.hasOwn(languageNames, language)) ||
+      Object.values(urls).some(u => u && !isHttpUrl(u))) {
+    return res.redirect('/admin/settings?error=1');
+  }
+  if (typeof companyName === 'string') s.companyName = companyName.trim().slice(0, 100);
   if (accentColor) s.accentColor = accentColor;
   if (theme) s.theme = theme;
   if (language) s.language = language;
-  s.privacyUrl = (privacyUrl||'').trim();
-  s.imprintUrl = (imprintUrl||'').trim();
-  s.termsUrl   = (termsUrl  ||'').trim();
+  Object.assign(s, urls);
   saveSettings(s);
   res.redirect('/admin/settings?success=1');
 });
@@ -380,19 +409,20 @@ app.post('/admin/settings/remove/:type', webAuth, (req, res) => {
 function settingsPage(s, q = {}) {
   const lang = s.language || 'de';
   const css = getCSS(s);
-  const toastJS = q.success ? `window.addEventListener('load',()=>showToast('ok','${t(lang,'toast_settings_saved')}'))` : '';
-  const langOpts = Object.entries(languageNames).map(([c,n])=>`<option value="${c}"${s.language===c?' selected':''}>${n}</option>`).join('');
+  const toastJS = q.success ? `window.addEventListener('load',()=>showToast('ok',${jsStr(t(lang,'toast_settings_saved'))}))`
+                : q.error   ? `window.addEventListener('load',()=>showToast('err',${jsStr(t(lang,'toast_error_settings'))}))` : '';
+  const langOpts = Object.entries(languageNames).map(([c,n])=>`<option value="${esc(c)}"${s.language===c?' selected':''}>${esc(n)}</option>`).join('');
 
   const logoPreview = s.logo
-    ? `<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px"><img src="/uploads/${s.logo}" style="max-height:44px;max-width:160px;object-fit:contain" alt="logo"><form method="POST" action="/admin/settings/remove/logo" style="display:inline"><button class="btn-ghost" type="submit">${t(lang,'settings_remove')}</button></form></div>`
+    ? `<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px"><img src="/uploads/${esc(s.logo)}" style="max-height:44px;max-width:160px;object-fit:contain" alt="logo"><form method="POST" action="/admin/settings/remove/logo" style="display:inline"><button class="btn-ghost" type="submit">${t(lang,'settings_remove')}</button></form></div>`
     : `<p style="font-size:.75rem;color:var(--muted);font-style:italic;margin-bottom:12px">— ${t(lang,'settings_current')}: Standard —</p>`;
   const faviconPreview = s.favicon
-    ? `<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px"><img src="/uploads/${s.favicon}" style="width:32px;height:32px;object-fit:contain;image-rendering:pixelated" alt="favicon"><form method="POST" action="/admin/settings/remove/favicon" style="display:inline"><button class="btn-ghost" type="submit">${t(lang,'settings_remove')}</button></form></div>`
+    ? `<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px"><img src="/uploads/${esc(s.favicon)}" style="width:32px;height:32px;object-fit:contain;image-rendering:pixelated" alt="favicon"><form method="POST" action="/admin/settings/remove/favicon" style="display:inline"><button class="btn-ghost" type="submit">${t(lang,'settings_remove')}</button></form></div>`
     : `<p style="font-size:.75rem;color:var(--muted);font-style:italic;margin-bottom:12px">— ${t(lang,'settings_current')}: Standard —</p>`;
 
   return `<!DOCTYPE html><html lang="${lang}"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${s.companyName||'Lynkivo'} · ${t(lang,'settings_title')}</title>
+<title>${esc(s.companyName||'Lynkivo')} · ${t(lang,'settings_title')}</title>
 ${faviconTag(s)}${fonts()}${baseCSS(css)}
 <style>
 body{background-image:radial-gradient(ellipse 60% 35% at 100% 0%,var(--glow2) 0%,transparent 55%)}
@@ -425,7 +455,7 @@ ${adminNav(s,'settings')}
       <div class="section-title">${t(lang,'settings_branding')}</div>
       <div class="card card-accent"><div class="card-body">
         <label class="field-label">${t(lang,'settings_company_name')}</label>
-        <input type="text" name="companyName" value="${(s.companyName||'').replace(/"/g,'&quot;')}" placeholder="${t(lang,'settings_company_placeholder')}">
+        <input type="text" name="companyName" value="${esc(s.companyName)}" maxlength="100" placeholder="${t(lang,'settings_company_placeholder')}">
       </div></div>
     </div>
 
@@ -437,10 +467,10 @@ ${adminNav(s,'settings')}
           <div>
             <label class="field-label">${t(lang,'settings_theme')}</label>
             <div class="theme-row">
-              <button type="button" class="t-btn${s.theme!=='light'?' on':''}" onclick="setTheme('dark',this)">${t(lang,'settings_theme_dark')}</button>
-              <button type="button" class="t-btn${s.theme==='light'?' on':''}" onclick="setTheme('light',this)">${t(lang,'settings_theme_light')}</button>
+              <button type="button" class="t-btn${s.theme!=='light'?' on':''}" data-theme="dark">${t(lang,'settings_theme_dark')}</button>
+              <button type="button" class="t-btn${s.theme==='light'?' on':''}" data-theme="light">${t(lang,'settings_theme_light')}</button>
             </div>
-            <input type="hidden" name="theme" id="themeInput" value="${s.theme||'dark'}">
+            <input type="hidden" name="theme" id="themeInput" value="${esc(s.theme)}">
           </div>
           <div>
             <label class="field-label">${t(lang,'settings_language')}</label>
@@ -449,8 +479,8 @@ ${adminNav(s,'settings')}
           <div class="full">
             <label class="field-label">${t(lang,'settings_accent_color')}</label>
             <div style="display:flex;gap:12px;align-items:center">
-              <input type="color" name="accentColor" id="cp" value="${s.accentColor||'#00e5ff'}" style="width:54px;flex-shrink:0">
-              <input type="text" id="hexIn" value="${s.accentColor||'#00e5ff'}" placeholder="#00e5ff" style="max-width:140px" oninput="syncHex(this)">
+              <input type="color" name="accentColor" id="cp" value="${esc(s.accentColor)}" style="width:54px;flex-shrink:0">
+              <input type="text" id="hexIn" value="${esc(s.accentColor)}" placeholder="#00e5ff" style="max-width:140px">
             </div>
             <div class="hint">${t(lang,'settings_accent_hint')}</div>
           </div>
@@ -463,9 +493,9 @@ ${adminNav(s,'settings')}
       <div class="section-title">${t(lang,'settings_legal')}</div>
       <div class="card card-accent"><div class="card-body">
         <div class="grid2">
-          <div><label class="field-label">${t(lang,'settings_privacy_url')}</label><input type="url" name="privacyUrl" value="${s.privacyUrl||''}" placeholder="https://..."></div>
-          <div><label class="field-label">${t(lang,'settings_imprint_url')}</label><input type="url" name="imprintUrl" value="${s.imprintUrl||''}" placeholder="https://..."></div>
-          <div class="full"><label class="field-label">${t(lang,'settings_terms_url')}</label><input type="url" name="termsUrl" value="${s.termsUrl||''}" placeholder="https://...">
+          <div><label class="field-label">${t(lang,'settings_privacy_url')}</label><input type="url" name="privacyUrl" value="${esc(s.privacyUrl)}" placeholder="https://..."></div>
+          <div><label class="field-label">${t(lang,'settings_imprint_url')}</label><input type="url" name="imprintUrl" value="${esc(s.imprintUrl)}" placeholder="https://..."></div>
+          <div class="full"><label class="field-label">${t(lang,'settings_terms_url')}</label><input type="url" name="termsUrl" value="${esc(s.termsUrl)}" placeholder="https://...">
           <div class="hint">${t(lang,'settings_legal_hint')}</div></div>
         </div>
       </div></div>
@@ -520,9 +550,10 @@ ${adminNav(s,'settings')}
 </main>
 <script>
 function setTheme(v,btn){document.getElementById('themeInput').value=v;document.querySelectorAll('.t-btn').forEach(b=>b.classList.remove('on'));btn.classList.add('on')}
+document.querySelectorAll('.t-btn').forEach(b=>b.addEventListener('click',()=>setTheme(b.dataset.theme,b)));
 const cp=document.getElementById('cp'),hx=document.getElementById('hexIn');
 cp.addEventListener('input',()=>hx.value=cp.value);
-function syncHex(el){if(/^#[0-9a-fA-F]{6}$/.test(el.value))cp.value=el.value}
+hx.addEventListener('input',()=>{if(/^#[0-9a-fA-F]{6}$/.test(hx.value))cp.value=hx.value});
 function showToast(type,msg){const w=document.getElementById('toast');const el=document.createElement('div');el.className='toast-item toast-'+type;el.textContent=msg;w.appendChild(el);setTimeout(()=>{el.style.opacity='0';el.style.transition='opacity .3s';setTimeout(()=>el.remove(),300)},3200)}
 ${toastJS}</script>
 </body></html>`;
@@ -540,6 +571,7 @@ api.get('/links', (req, res) => {
 api.post('/links', (req, res) => {
   const { slug, target } = req.body;
   if (!target) return res.status(400).json({ error: '`target` is required' });
+  if (!isHttpUrl(target)) return res.status(400).json({ error: '`target` must be an http(s) URL' });
   const db = loadDB();
   const key = slug?.trim() || nanoid(7);
   if (db.links[key]) return res.status(409).json({ error: `Slug "${key}" already exists` });
@@ -550,6 +582,7 @@ api.post('/links', (req, res) => {
 api.put('/links/:slug', (req, res) => {
   const { target } = req.body;
   if (!target) return res.status(400).json({ error: '`target` is required' });
+  if (!isHttpUrl(target)) return res.status(400).json({ error: '`target` must be an http(s) URL' });
   const db = loadDB();
   if (!db.links[req.params.slug]) return res.status(404).json({ error: 'Not found' });
   db.links[req.params.slug].target = target.trim(); saveDB(db);
@@ -584,12 +617,12 @@ function notFoundPage(s, slug) {
   const lang = s.language||'de';
   const css = getCSS(s);
   return `<!DOCTYPE html><html lang="${lang}"><head>
-<meta charset="UTF-8"><title>404 · ${s.companyName||'Lynkivo'}</title>
+<meta charset="UTF-8"><title>404 · ${esc(s.companyName||'Lynkivo')}</title>
 ${faviconTag(s)}${fonts()}${baseCSS(css)}
 <style>body{display:flex;align-items:center;justify-content:center;text-align:center;background-image:radial-gradient(ellipse 60% 40% at 50% 20%,var(--glow) 0%,transparent 65%)}
 .n{font-family:'Syne',sans-serif;font-weight:800;font-size:8rem;line-height:1;color:var(--accent);opacity:.9}
 .m{color:var(--muted);margin:8px 0 24px;font-size:.9rem}</style></head><body>
-<div><div class="n">404</div><div class="m">/${slug} — ${t(lang,'not_found_text')}</div>
+<div><div class="n">404</div><div class="m">/${esc(slug)} —${t(lang,'not_found_text')}</div>
 <a href="/" class="btn-ghost" style="display:inline-block">${t(lang,'not_found_back')}</a></div>
 </body></html>`;
 }
