@@ -9,9 +9,12 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    # PORT from .env is used everywhere: host port, container port, app port.
-    ports:
-      - "${PORT:-3000}:${PORT:-3000}"
+    # PORT from .env is the app port inside the container. Nothing is published to the
+    # host: the reverse proxy reaches the app over a shared Docker network.
+    # Proxy network or a local port go into docker-compose.override.yml
+    # (see docker-compose.override.example.yml), which is not part of the repo.
+    expose:
+      - "${PORT:-3000}"
     volumes:
       # Persistent data: links DB, settings, uploaded logos/favicons
       - lynkivo_data:/app/data

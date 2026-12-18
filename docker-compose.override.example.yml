@@ -1,0 +1,26 @@
+# Copy to docker-compose.override.yml (ignored by git, never uploaded by `npm run bundle`)
+# and keep the variant you need. docker compose merges it automatically.
+
+# ── Variant A: behind a reverse proxy (e.g. Nginx Proxy Manager) in Docker ────
+# The proxy forwards to http://lynkivo:<PORT>. Replace the network name with the
+# proxy's network (`docker network ls`).
+services:
+  lynkivo:
+    networks:
+      - default
+      - proxy
+
+networks:
+  proxy:
+    external: true
+    name: nginx-reverse-proxy_default
+
+# ── Variant B: local testing without a proxy ─────────────────────────────────
+# Replace everything above with:
+#
+# services:
+#   lynkivo:
+#     ports:
+#       - "127.0.0.1:${PORT:-3000}:${PORT:-3000}"
+#     environment:
+#       COOKIE_SECURE: "false"   # login over plain http://localhost

@@ -1,0 +1,14 @@
+# Only what the dockerfile copies is needed in the build context
+.git
+.env
+.env.*
+node_modules
+data
+uploads
+dist
+test
+scripts
+*.md
+docker-compose*.yml
+db.json
+settings.json
