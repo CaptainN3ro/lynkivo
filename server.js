@@ -3,6 +3,7 @@ import express from 'express';
 import session from 'express-session';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
+import { rateLimit } from 'express-rate-limit';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
 import { nanoid } from 'nanoid';
 import path from 'path';
@@ -10,7 +11,7 @@ import { fileURLToPath } from 'url';
 import { t, languageNames } from './i18n.js';
 import { generatePalette, paletteToCSS } from './colors.js';
 import { checkOpenSSL } from './runtime-check.js';
-import { esc, jsStr, isHexColor, isHttpUrl, isValidSlug, hasLink, THEMES } from './security.js';
+import { esc, jsStr, isHexColor, isHttpUrl, isValidSlug, hasLink, safeEqual, THEMES } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -36,6 +37,13 @@ const MASTER_PASSWORD = requireEnv('MASTER_PASSWORD');
 const SESSION_SECRET  = requireEnv('SESSION_SECRET');
 const BASE_URL        = requireEnv('BASE_URL').replace(/\/$/, ''); // strip trailing slash
 const PORT            = process.env.PORT || 3000;
+// Session cookie only over HTTPS (TLS ends at the reverse proxy). Set COOKIE_SECURE=false for plain-http local testing.
+const COOKIE_SECURE   = process.env.COOKIE_SECURE !== 'false';
+// Number of reverse proxies in front of the app (Nginx Proxy Manager = 1). Needed for client IP and HTTPS detection.
+const TRUST_PROXY     = Number.parseInt(process.env.TRUST_PROXY ?? '1', 10) || 0;
+
+if (SESSION_SECRET.length < 32) console.warn('⚠️  SESSION_SECRET ist kürzer als 32 Zeichen — bitte einen langen Zufallswert verwenden.');
+if (!COOKIE_SECURE) console.warn('⚠️  COOKIE_SECURE=false — Session-Cookie wird auch über http gesendet (nur für lokale Tests).');
 
 // DATA_DIR defaults to ./data locally; Docker sets it to /app/data via ENV
 const DATA_DIR      = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -86,7 +94,12 @@ const upload = multer({ storage, limits: { fileSize: 2 * 1024 * 1024 } });
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
-app.use(session({ secret: SESSION_SECRET, resave: false, saveUninitialized: false, cookie: { httpOnly: true, maxAge: 86400000 } }));
+app.set('trust proxy', TRUST_PROXY);
+const SESSION_COOKIE = 'lynkivo.sid';
+app.use(session({
+  name: SESSION_COOKIE, secret: SESSION_SECRET, resave: false, saveUninitialized: false,
+  cookie: { httpOnly: true, secure: COOKIE_SECURE, sameSite: 'lax', maxAge: 86400000 },
+}));
 app.use('/uploads', express.static(UPLOADS_DIR));
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -167,10 +180,21 @@ function adminNav(s, active) {
 }
 
 // ── Auth guards ───────────────────────────────────────────────────────────────
+// Brute-force protection: only failed authentications count (status 401).
+const countFailures = { skipSuccessfulRequests: true, requestWasSuccessful: (req, res) => res.statusCode !== 401, standardHeaders: 'draft-8', legacyHeaders: false };
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 5, ...countFailures,
+  handler: (req, res) => res.status(429).send(loginPage(loadSettings(), 'login_rate_limited')),
+});
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 10, ...countFailures,
+  handler: (req, res) => res.status(429).json({ error: 'Too many failed authentication attempts' }),
+});
+
 function apiAuth(req, res, next) {
   const h = req.headers['authorization'] || '';
   const tok = h.startsWith('Bearer ') ? h.slice(7) : h;
-  if (tok !== MASTER_PASSWORD) return res.status(401).json({ error: 'Unauthorized' });
+  if (!safeEqual(tok, MASTER_PASSWORD)) return res.status(401).json({ error: 'Unauthorized' });
   next();
 }
 function webAuth(req, res, next) {
@@ -185,14 +209,21 @@ app.get('/login', (req, res) => {
   if (req.session.authenticated) return res.redirect('/admin');
   res.send(loginPage(loadSettings()));
 });
-app.post('/login', (req, res) => {
-  const s = loadSettings();
-  if (req.body.password === MASTER_PASSWORD) { req.session.authenticated = true; return res.redirect('/admin'); }
-  res.send(loginPage(s, true));
+app.post('/login', loginLimiter, (req, res, next) => {
+  if (!safeEqual(req.body?.password, MASTER_PASSWORD)) return res.status(401).send(loginPage(loadSettings(), 'login_error'));
+  // New session ID after login (session fixation)
+  req.session.regenerate(err => {
+    if (err) return next(err);
+    req.session.authenticated = true;
+    req.session.save(err2 => err2 ? next(err2) : res.redirect('/admin'));
+  });
 });
-app.post('/logout', (req, res) => { req.session.destroy(); res.redirect('/login'); });
+app.post('/logout', (req, res) => {
+  req.session.destroy(() => { res.clearCookie(SESSION_COOKIE); res.redirect('/login'); });
+});
 
-function loginPage(s, err = false) {
+// errKey: i18n key of the error message, or '' for none
+function loginPage(s, errKey = '') {
   const lang = s.language || 'de';
   const css = getCSS(s);
   const logoHtml = s.logo
@@ -220,7 +251,7 @@ body{display:flex;flex-direction:column;align-items:center;justify-content:cente
   <div class="card card-accent" style="padding:44px 40px">
     ${logoHtml}
     <div class="sub">${t(lang,'login_subtitle')}</div>
-    ${err?`<div class="err">⚠ ${t(lang,'login_error')}</div>`:''}
+    ${errKey?`<div class="err">⚠ ${t(lang,errKey)}</div>`:''}
     <form method="POST" action="/login">
       <label class="field-label" for="pw">${t(lang,'login_password_label')}</label>
       <input type="password" id="pw" name="password" autofocus autocomplete="current-password" placeholder="••••••••••">
@@ -572,7 +603,7 @@ ${toastJS}</script>
 // REST API
 // ════════════════════════════════════════════════════════════════════════════
 const api = express.Router();
-api.use(apiAuth);
+api.use(apiLimiter, apiAuth);
 api.get('/links', (req, res) => {
   const db = loadDB();
   res.json({ count: Object.keys(db.links).length, links: Object.entries(db.links).map(([slug,d])=>({slug,...d,shortUrl:`${BASE_URL}/${slug}`})) });
@@ -605,6 +636,7 @@ api.delete('/links/:slug', (req, res) => {
   res.json({ message: `Slug "${req.params.slug}" deleted` });
 });
 app.use('/api', api);
+// /api/* already passed apiLimiter + apiAuth in the router above
 app.get('/api/settings', apiAuth, (req, res) => {
   const s = loadSettings();
   res.json({ companyName: s.companyName, theme: s.theme, language: s.language, accentColor: s.accentColor });
