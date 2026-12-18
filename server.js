@@ -10,7 +10,7 @@ import { fileURLToPath } from 'url';
 import { t, languageNames } from './i18n.js';
 import { generatePalette, paletteToCSS } from './colors.js';
 import { checkOpenSSL } from './runtime-check.js';
-import { esc, jsStr, isHexColor, isHttpUrl, THEMES } from './security.js';
+import { esc, jsStr, isHexColor, isHttpUrl, isValidSlug, hasLink, THEMES } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -53,7 +53,10 @@ const DEFAULT_SETTINGS = {
 // ── Persistence ───────────────────────────────────────────────────────────────
 function loadDB() {
   if (!existsSync(DB_FILE)) writeFileSync(DB_FILE, JSON.stringify({ links: {} }));
-  return JSON.parse(readFileSync(DB_FILE, 'utf8'));
+  const db = JSON.parse(readFileSync(DB_FILE, 'utf8'));
+  // Null-prototype object: keys like "__proto__" can never reach Object.prototype
+  db.links = Object.assign(Object.create(null), db.links);
+  return db;
 }
 function saveDB(db) { writeFileSync(DB_FILE, JSON.stringify(db, null, 2)); }
 function loadSettings() {
@@ -87,6 +90,9 @@ app.use(session({ secret: SESSION_SECRET, resave: false, saveUninitialized: fals
 app.use('/uploads', express.static(UPLOADS_DIR));
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+// Paths used by the app itself cannot be short-link slugs
+const RESERVED = new Set(['admin','login','logout','api','uploads']);
+const isCreatableSlug = slug => isValidSlug(slug) && !RESERVED.has(slug.toLowerCase());
 const getCSS = s => paletteToCSS(generatePalette(s.accentColor || '#00e5ff', s.theme || 'dark'));
 
 function faviconTag(s) {
@@ -234,22 +240,25 @@ app.post('/admin/create', webAuth, (req, res) => {
   const { slug, target } = req.body;
   if (!target) return res.redirect('/admin?error=missing_target');
   if (!isHttpUrl(target)) return res.redirect('/admin?error=invalid_url');
+  const key = (typeof slug === 'string' ? slug.trim() : '') || nanoid(7);
+  if (!isCreatableSlug(key)) return res.redirect('/admin?error=invalid_slug');
   const db = loadDB();
-  const key = slug?.trim() || nanoid(7);
-  if (db.links[key]) return res.redirect(`/admin?error=slug_taken&slug=${encodeURIComponent(key)}`);
+  if (hasLink(db.links, key)) return res.redirect(`/admin?error=slug_taken&slug=${encodeURIComponent(key)}`);
   db.links[key] = { target: target.trim(), created: new Date().toISOString(), hits: 0 };
   saveDB(db);
   res.redirect(`/admin?success=created&slug=${encodeURIComponent(key)}`);
 });
 app.post('/admin/delete/:slug', webAuth, (req, res) => {
-  const db = loadDB(); delete db.links[req.params.slug]; saveDB(db);
+  const db = loadDB();
+  if (!hasLink(db.links, req.params.slug)) return res.redirect('/admin?error=not_found');
+  delete db.links[req.params.slug]; saveDB(db);
   res.redirect('/admin?success=deleted');
 });
 app.post('/admin/update/:slug', webAuth, (req, res) => {
   const { target } = req.body;
   if (!isHttpUrl(target)) return res.redirect('/admin?error=invalid_url');
   const db = loadDB();
-  if (!db.links[req.params.slug]) return res.redirect('/admin?error=not_found');
+  if (!hasLink(db.links, req.params.slug)) return res.redirect('/admin?error=not_found');
   db.links[req.params.slug].target = target.trim(); saveDB(db);
   res.redirect('/admin?success=updated');
 });
@@ -572,9 +581,10 @@ api.post('/links', (req, res) => {
   const { slug, target } = req.body;
   if (!target) return res.status(400).json({ error: '`target` is required' });
   if (!isHttpUrl(target)) return res.status(400).json({ error: '`target` must be an http(s) URL' });
+  const key = (typeof slug === 'string' ? slug.trim() : '') || nanoid(7);
+  if (!isCreatableSlug(key)) return res.status(400).json({ error: '`slug` must match [a-zA-Z0-9_-]{1,64} and not be reserved' });
   const db = loadDB();
-  const key = slug?.trim() || nanoid(7);
-  if (db.links[key]) return res.status(409).json({ error: `Slug "${key}" already exists` });
+  if (hasLink(db.links, key)) return res.status(409).json({ error: `Slug "${key}" already exists` });
   db.links[key] = { target: target.trim(), created: new Date().toISOString(), hits: 0 };
   saveDB(db);
   res.status(201).json({ slug: key, target: target.trim(), shortUrl: `${BASE_URL}/${key}` });
@@ -584,13 +594,13 @@ api.put('/links/:slug', (req, res) => {
   if (!target) return res.status(400).json({ error: '`target` is required' });
   if (!isHttpUrl(target)) return res.status(400).json({ error: '`target` must be an http(s) URL' });
   const db = loadDB();
-  if (!db.links[req.params.slug]) return res.status(404).json({ error: 'Not found' });
+  if (!hasLink(db.links, req.params.slug)) return res.status(404).json({ error: 'Not found' });
   db.links[req.params.slug].target = target.trim(); saveDB(db);
   res.json({ slug: req.params.slug, target: target.trim() });
 });
 api.delete('/links/:slug', (req, res) => {
   const db = loadDB();
-  if (!db.links[req.params.slug]) return res.status(404).json({ error: 'Not found' });
+  if (!hasLink(db.links, req.params.slug)) return res.status(404).json({ error: 'Not found' });
   delete db.links[req.params.slug]; saveDB(db);
   res.json({ message: `Slug "${req.params.slug}" deleted` });
 });
@@ -601,11 +611,10 @@ app.get('/api/settings', apiAuth, (req, res) => {
 });
 
 // ── Redirect ──────────────────────────────────────────────────────────────────
-const RESERVED = new Set(['admin','login','logout','api','uploads']);
 app.get('/:slug', (req, res) => {
   if (RESERVED.has(req.params.slug)) return res.status(404).send('Not found');
   const db = loadDB();
-  const link = db.links[req.params.slug];
+  const link = hasLink(db.links, req.params.slug) ? db.links[req.params.slug] : null;
   if (!link) { const s = loadSettings(); return res.status(404).send(notFoundPage(s, req.params.slug)); }
   db.links[req.params.slug].hits++;
   saveDB(db);
