@@ -30,7 +30,9 @@ USER lynkivo
 # Tell the app where to store persistent data
 ENV DATA_DIR=/app/data
 
-EXPOSE 3000
+# Documentation only: the app listens on PORT from .env (compose passes it as build arg)
+ARG PORT=3000
+EXPOSE ${PORT}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:${PORT:-3000}/login > /dev/null || exit 1

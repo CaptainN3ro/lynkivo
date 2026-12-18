@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: dockerfile
+      args:
+        PORT: ${PORT:-3000}
     container_name: lynkivo
     restart: unless-stopped
     env_file:
