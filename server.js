@@ -11,7 +11,7 @@ import { fileURLToPath } from 'url';
 import { t, languageNames } from './i18n.js';
 import { generatePalette, paletteToCSS } from './colors.js';
 import { checkOpenSSL } from './runtime-check.js';
-import { esc, jsStr, isHexColor, isHttpUrl, isValidSlug, hasLink, safeEqual, THEMES } from './security.js';
+import { esc, jsStr, isHexColor, isHttpUrl, isValidSlug, hasLink, safeEqual, THEMES, UPLOAD_TYPES, isAllowedUpload } from './security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -84,11 +84,24 @@ function sanitizeSettings(s) {
 function saveSettings(s) { writeFileSync(SETTINGS_FILE, JSON.stringify(s, null, 2)); }
 
 // ── File upload ───────────────────────────────────────────────────────────────
+// Only logo/favicon as PNG, JPG, WebP or ICO. No SVG/HTML: files are served from the app's own origin.
 const storage = multer.diskStorage({
   destination: UPLOADS_DIR,
-  filename: (req, file, cb) => cb(null, `${req.params.type}_${Date.now()}${path.extname(file.originalname).toLowerCase()}`)
+  // req.uploadType was checked by checkUploadType; the extension by fileFilter
+  filename: (req, file, cb) => cb(null, `${req.uploadType}_${Date.now()}${path.extname(file.originalname).toLowerCase()}`)
 });
-const upload = multer({ storage, limits: { fileSize: 2 * 1024 * 1024 } });
+const upload = multer({
+  storage,
+  limits: { fileSize: 2 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => cb(null, isAllowedUpload(file.originalname, file.mimetype)),
+});
+function checkUploadType(req, res, next) {
+  if (!UPLOAD_TYPES.includes(req.params.type)) return res.redirect('/admin/settings?error=1');
+  req.uploadType = req.params.type;
+  next();
+}
+// multer errors (too large, unexpected field, ...) become a normal error redirect
+const uploadFile = (req, res, next) => upload.single('file')(req, res, err => err ? res.redirect('/admin/settings?error=1') : next());
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.use(express.json());
@@ -100,7 +113,13 @@ app.use(session({
   name: SESSION_COOKIE, secret: SESSION_SECRET, resave: false, saveUninitialized: false,
   cookie: { httpOnly: true, secure: COOKIE_SECURE, sameSite: 'lax', maxAge: 86400000 },
 }));
-app.use('/uploads', express.static(UPLOADS_DIR));
+app.use('/uploads', express.static(UPLOADS_DIR, {
+  setHeaders: res => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Uploaded files are images only; never let them run scripts if opened directly
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox");
+  },
+}));
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 // Paths used by the app itself cannot be short-link slugs
@@ -428,19 +447,19 @@ app.post('/admin/settings', webAuth, (req, res) => {
   res.redirect('/admin/settings?success=1');
 });
 
-app.post('/admin/settings/upload/:type', webAuth, upload.single('file'), (req, res) => {
-  const type = req.params.type;
-  if (!['logo','favicon'].includes(type)) return res.redirect('/admin/settings?error=1');
+app.post('/admin/settings/upload/:type', webAuth, checkUploadType, uploadFile, (req, res) => {
+  const type = req.uploadType;
+  if (!req.file) return res.redirect('/admin/settings?error=1'); // no file or rejected by fileFilter
   const s = loadSettings();
   if (s[type]) { try { unlinkSync(path.join(UPLOADS_DIR, s[type])); } catch {} }
-  s[type] = req.file ? req.file.filename : null;
+  s[type] = req.file.filename;
   saveSettings(s);
   res.redirect('/admin/settings?success=1');
 });
 
 app.post('/admin/settings/remove/:type', webAuth, (req, res) => {
   const type = req.params.type;
-  if (!['logo','favicon'].includes(type)) return res.redirect('/admin/settings?error=1');
+  if (!UPLOAD_TYPES.includes(type)) return res.redirect('/admin/settings?error=1');
   const s = loadSettings();
   if (s[type]) { try { unlinkSync(path.join(UPLOADS_DIR, s[type])); } catch {} s[type] = null; saveSettings(s); }
   res.redirect('/admin/settings?success=1');
@@ -552,7 +571,7 @@ ${adminNav(s,'settings')}
       ${logoPreview}
       <form method="POST" action="/admin/settings/upload/logo" enctype="multipart/form-data">
         <div class="upload-row">
-          <input type="file" name="file" accept="image/png,image/svg+xml,image/jpeg,image/gif,image/webp" style="font-size:.78rem;color:var(--muted);background:none;border:none;padding:0;width:auto">
+          <input type="file" name="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" style="font-size:.78rem;color:var(--muted);background:none;border:none;padding:0;width:auto">
           <button class="btn-primary" type="submit">${t(lang,'settings_upload_logo')}</button>
         </div>
       </form>
@@ -567,7 +586,7 @@ ${adminNav(s,'settings')}
       ${faviconPreview}
       <form method="POST" action="/admin/settings/upload/favicon" enctype="multipart/form-data">
         <div class="upload-row">
-          <input type="file" name="file" accept="image/png,image/x-icon,image/vnd.microsoft.icon,image/svg+xml" style="font-size:.78rem;color:var(--muted);background:none;border:none;padding:0;width:auto">
+          <input type="file" name="file" accept=".png,.ico,image/png,image/x-icon,image/vnd.microsoft.icon" style="font-size:.78rem;color:var(--muted);background:none;border:none;padding:0;width:auto">
           <button class="btn-primary" type="submit">${t(lang,'settings_upload_favicon')}</button>
         </div>
       </form>
