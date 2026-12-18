@@ -28,19 +28,27 @@ SESSION_SECRET=<zufälliger-langer-string>
 PORT=3000
 ```
 
-> **SESSION_SECRET** generieren:
+> **SESSION_SECRET** generieren (mindestens 32 Zeichen):
 > ```bash
-> node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+> openssl rand -hex 32
 > ```
 
-### 3. Starten
-Die package-lock.json ist notwendig, deshalb empfiehlt es sich das npm install auszuführen
+### 3. Zugriff festlegen: `docker-compose.override.yml`
+
+Die `docker-compose.yml` gibt bewusst **keinen Port nach außen** frei. Wie der Container erreichbar ist, steht in einer eigenen `docker-compose.override.yml`. Sie ist nicht im Repo (`.gitignore`) und wird von Docker Compose automatisch dazugeladen.
+
 ```bash
-npm install
-docker compose up -d
+cp docker-compose.override.example.yml docker-compose.override.yml
 ```
 
-Der Container ist unter **http://localhost:3000** (oder deiner `BASE_URL`) erreichbar.
+- **Variante A – hinter einem Reverse Proxy im Docker-Netzwerk** (z. B. Nginx Proxy Manager): Netzwerknamen des Proxys eintragen (`docker network ls`). Im Proxy als Ziel `http://lynkivo:<PORT>` angeben.
+- **Variante B – lokal testen**: Port `127.0.0.1:<PORT>` freigeben und `COOKIE_SECURE=false`, damit der Login über `http://localhost` funktioniert.
+
+### 4. Starten
+
+```bash
+docker compose up -d --build
+```
 
 ### Weitere nützliche Befehle
 
@@ -49,7 +57,7 @@ docker compose logs -f          # Logs verfolgen
 docker compose restart lynkivo  # Neustart
 docker compose down             # Stoppen (Daten bleiben im Volume erhalten)
 docker compose down -v          # Stoppen UND Volume löschen (Datenverlust!)
-docker compose pull && docker compose up -d --build  # Update nach Code-Änderung
+docker compose up -d --build     # Update nach Code-Änderung
 ```
 
 ---
@@ -59,7 +67,15 @@ docker compose pull && docker compose up -d --build  # Update nach Code-Änderun
 ```bash
 npm install
 cp .env.example .env   # .env anpassen
+# für http://localhost in .env: COOKIE_SECURE=false
 npm run dev            # startet mit --watch (auto-reload)
+npm test               # Tests (Node 24)
+```
+
+Ohne lokales Node 24 laufen die Tests auch im Container:
+
+```bash
+docker run --rm -v "$PWD":/w -w /w node:24-alpine sh -c "npm ci && npm test"
 ```
 
 ---
@@ -85,16 +101,46 @@ Beim lokalen Betrieb liegt der `data/`-Ordner im Projektverzeichnis.
 |-------------------|---------|------------|--------------|
 | `BASE_URL`        | ✅      | —          | Öffentliche URL ohne abschließenden Slash. Wird für alle generierten Kurzlinks verwendet. |
 | `MASTER_PASSWORD` | ✅      | —          | Passwort für Login & API. |
-| `SESSION_SECRET`  | ✅      | —          | Zufälliger String zum Signieren von Session-Cookies. |
-| `PORT`            | —       | `3000`     | Port im Container. |
+| `SESSION_SECRET`  | ✅      | —          | Zufälliger String (mind. 32 Zeichen) zum Signieren von Session-Cookies. |
+| `PORT`            | —       | `3000`     | Port der App im Container. Wird überall aus `.env` übernommen (Compose, Healthcheck, `EXPOSE`). |
+| `COOKIE_SECURE`   | —       | `true`     | Session-Cookie nur über HTTPS. Nur für lokale Tests über http auf `false` setzen. |
+| `TRUST_PROXY`     | —       | `1`        | Anzahl Reverse Proxys vor der App. Nötig für Client-IP (Login-Sperre) und HTTPS-Erkennung. `0`, wenn die App direkt erreichbar ist. |
 | `DATA_DIR`        | —       | `/app/data`| Pfad für persistente Daten (wird vom Dockerfile gesetzt). |
 
-Sollte der Port ein anderer sein, muss dieser sowohl in der Dockerfile (Zeile 36), in der docker-compse im Bereich Ports, als auch in den Environmentvariablen geändert werden.
 ---
 
 ## Reverse Proxy (nginx)
 
-Falls nginx Reverse Proxy verwendet wird, muss die öffentliche URL der aus der .env-Datei entsprechen.
+- Die öffentliche URL muss `BASE_URL` aus der `.env` entsprechen.
+- Der Proxy muss `X-Forwarded-For` und `X-Forwarded-Proto` setzen (Nginx Proxy Manager macht das standardmäßig). Ohne `X-Forwarded-Proto: https` wird das Session-Cookie nicht gesetzt und der Login schlägt fehl.
+- Die App sollte nur über den Proxy erreichbar sein, sonst lässt sich die Login-Sperre über einen gefälschten `X-Forwarded-For`-Header umgehen.
+
+---
+
+## Deployment per SFTP
+
+Wenn auf dem Server kein Git verwendet wird:
+
+```bash
+npm run bundle
+```
+
+Das legt unter `dist/lynkivo/` genau die Dateien ab, die der Server braucht, mit LF-Zeilenenden und einer `SHA256SUMS`. `.env`, `docker-compose.override.yml` und Daten sind nie enthalten, die Server-Dateien bleiben also unberührt. Inhalt des Ordners ins Projektverzeichnis auf dem Server kopieren, dann dort:
+
+```bash
+sha256sum -c SHA256SUMS && rm SHA256SUMS && docker compose up -d --build
+```
+
+Hinweis: Das Volume heißt `<Ordnername>_lynkivo_data`. Den Projektordner auf dem Server deshalb nicht umbenennen, sonst startet die App mit leerer Datenbank.
+
+---
+
+## Sicherheit
+
+- Login und API: nach 5 bzw. 10 Fehlversuchen pro IP 15 Minuten gesperrt (HTTP 429)
+- Session-Cookie `Secure`, `HttpOnly`, `SameSite=Lax`; neue Session-ID nach dem Login
+- Alle Ausgaben werden escaped, Content-Security-Policy mit Nonce
+- Uploads nur als PNG, JPG, WebP oder ICO (kein SVG)
 
 ---
 
@@ -183,5 +229,5 @@ curl -X DELETE \
 - 🌍 Mehrsprachig (Deutsch, English, Französisch)
 - 🏢 Firmenname, Logo & Favicon hochladbar
 - ⚖️ Datenschutz-, Impressum- und AGB-Links auf der Login-Seite
-- 🔐 Master-Passwort für UI & API
+- 🔐 Master-Passwort für UI & API, mit Sperre nach Fehlversuchen
 - 🐳 Docker-ready mit Named Volume für persistente Daten
