@@ -142,3 +142,5 @@ vite.config.ts.timestamp-*
 docker-compose.override.yml
 data/
 uploads/
+/db.json
+/settings.json
