@@ -4,6 +4,8 @@ import session from 'express-session';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import { rateLimit } from 'express-rate-limit';
+import helmet from 'helmet';
+import { randomBytes } from 'crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
 import { nanoid } from 'nanoid';
 import path from 'path';
@@ -81,6 +83,22 @@ function sanitizeSettings(s) {
   s.companyName = String(s.companyName ?? '');
   return s;
 }
+// Hits are collected in memory and written in one go (at most every 5 s, on shutdown
+// and before links are listed) instead of rewriting db.json on every redirect.
+const pendingHits = new Map();
+let hitTimer = null;
+function countHit(slug) {
+  pendingHits.set(slug, (pendingHits.get(slug) || 0) + 1);
+  hitTimer ??= setTimeout(flushHits, 5000);
+}
+function flushHits() {
+  if (hitTimer) { clearTimeout(hitTimer); hitTimer = null; }
+  if (!pendingHits.size) return;
+  const db = loadDB();
+  for (const [slug, n] of pendingHits) if (Object.hasOwn(db.links, slug)) db.links[slug].hits = (Number(db.links[slug].hits) || 0) + n;
+  pendingHits.clear();
+  saveDB(db);
+}
 function saveSettings(s) { writeFileSync(SETTINGS_FILE, JSON.stringify(s, null, 2)); }
 
 // ── File upload ───────────────────────────────────────────────────────────────
@@ -104,6 +122,29 @@ function checkUploadType(req, res, next) {
 const uploadFile = (req, res, next) => upload.single('file')(req, res, err => err ? res.redirect('/admin/settings?error=1') : next());
 
 // ── Middleware ────────────────────────────────────────────────────────────────
+// Security headers. Inline <script> blocks need the per-request nonce; inline styles stay allowed.
+app.use((req, res, next) => { res.locals.nonce = randomBytes(16).toString('base64'); next(); });
+app.use(helmet({
+  contentSecurityPolicy: {
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", (req, res) => `'nonce-${res.locals.nonce}'`],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com'],
+      imgSrc: ["'self'", 'data:'],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+    },
+  },
+  // Keep the browser default so link targets still see the short-link domain as referrer
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  // HSTS only for this host; subdomains are not ours to decide
+  strictTransportSecurity: { maxAge: 15552000, includeSubDomains: false },
+  crossOriginEmbedderPolicy: false,
+}));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
@@ -284,7 +325,7 @@ body{display:flex;flex-direction:column;align-items:center;justify-content:cente
 // ════════════════════════════════════════════════════════════════════════════
 // DASHBOARD
 // ════════════════════════════════════════════════════════════════════════════
-app.get('/admin', webAuth, (req, res) => res.send(dashboardPage(loadSettings(), loadDB().links, req.query)));
+app.get('/admin', webAuth, (req, res) => { flushHits(); res.send(dashboardPage(loadSettings(), loadDB().links, req.query, res.locals.nonce)); });
 
 app.post('/admin/create', webAuth, (req, res) => {
   const { slug, target } = req.body;
@@ -313,7 +354,7 @@ app.post('/admin/update/:slug', webAuth, (req, res) => {
   res.redirect('/admin?success=updated');
 });
 
-function dashboardPage(s, links, q = {}) {
+function dashboardPage(s, links, q = {}, nonce = '') {
   const lang = s.language || 'de';
   const css = getCSS(s);
   const entries = Object.entries(links);
@@ -405,7 +446,7 @@ ${adminNav(s,'links')}
     </form>
   </div>
 </div>
-<script>
+<script nonce="${nonce}">
 function openEdit(slug,target){document.getElementById('editTarget').value=target;document.getElementById('editForm').action='/admin/update/'+slug;document.getElementById('modal').classList.add('open');setTimeout(()=>document.getElementById('editTarget').focus(),50)}
 function closeModal(){document.getElementById('modal').classList.remove('open')}
 document.getElementById('modal').addEventListener('click',e=>{if(e.target===e.currentTarget)closeModal()})
@@ -425,7 +466,7 @@ ${toastJS?`window.addEventListener('load',()=>${toastJS})`:''}</script>
 // ════════════════════════════════════════════════════════════════════════════
 // SETTINGS
 // ════════════════════════════════════════════════════════════════════════════
-app.get('/admin/settings', webAuth, (req, res) => res.send(settingsPage(loadSettings(), req.query)));
+app.get('/admin/settings', webAuth, (req, res) => res.send(settingsPage(loadSettings(), req.query, res.locals.nonce)));
 
 app.post('/admin/settings', webAuth, (req, res) => {
   const s = loadSettings();
@@ -465,7 +506,7 @@ app.post('/admin/settings/remove/:type', webAuth, (req, res) => {
   res.redirect('/admin/settings?success=1');
 });
 
-function settingsPage(s, q = {}) {
+function settingsPage(s, q = {}, nonce = '') {
   const lang = s.language || 'de';
   const css = getCSS(s);
   const toastJS = q.success ? `window.addEventListener('load',()=>showToast('ok',${jsStr(t(lang,'toast_settings_saved'))}))`
@@ -607,7 +648,7 @@ ${adminNav(s,'settings')}
     </div></div>
   </div>
 </main>
-<script>
+<script nonce="${nonce}">
 function setTheme(v,btn){document.getElementById('themeInput').value=v;document.querySelectorAll('.t-btn').forEach(b=>b.classList.remove('on'));btn.classList.add('on')}
 document.querySelectorAll('.t-btn').forEach(b=>b.addEventListener('click',()=>setTheme(b.dataset.theme,b)));
 const cp=document.getElementById('cp'),hx=document.getElementById('hexIn');
@@ -624,6 +665,7 @@ ${toastJS}</script>
 const api = express.Router();
 api.use(apiLimiter, apiAuth);
 api.get('/links', (req, res) => {
+  flushHits();
   const db = loadDB();
   res.json({ count: Object.keys(db.links).length, links: Object.entries(db.links).map(([slug,d])=>({slug,...d,shortUrl:`${BASE_URL}/${slug}`})) });
 });
@@ -667,8 +709,7 @@ app.get('/:slug', (req, res) => {
   const db = loadDB();
   const link = hasLink(db.links, req.params.slug) ? db.links[req.params.slug] : null;
   if (!link) { const s = loadSettings(); return res.status(404).send(notFoundPage(s, req.params.slug)); }
-  db.links[req.params.slug].hits++;
-  saveDB(db);
+  countHit(req.params.slug);
   res.redirect(302, link.target);
 });
 app.get('/', (req, res) => res.redirect('/admin'));
@@ -689,8 +730,17 @@ ${faviconTag(s)}${fonts()}${baseCSS(css)}
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 // Bind to 0.0.0.0 so Docker port-mapping works correctly
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`\n⚡ Lynkivo läuft auf http://0.0.0.0:${PORT}`);
   console.log(`   Base URL:  ${BASE_URL}`);
   console.log(`   Admin:     ${BASE_URL}/admin\n`);
 });
+
+// Write pending hits before the container stops (node runs as PID 1 and gets SIGTERM)
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    try { flushHits(); } catch (e) { console.error(e); }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  });
+}
